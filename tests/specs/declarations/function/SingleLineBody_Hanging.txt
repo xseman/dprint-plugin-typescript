@@ -1,0 +1,8 @@
+~~ singleLineBody: maintain, arguments.preferHanging: always, lineWidth: 50 ~~
+== should keep hanging arguments on the next line ==
+items.forEach(itemValue => { console.log(itemValue, 1); });
+
+[expect]
+items.forEach(
+    itemValue => { console.log(itemValue, 1); },
+);

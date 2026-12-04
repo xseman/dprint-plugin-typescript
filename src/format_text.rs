@@ -3,19 +3,23 @@ use std::sync::Arc;
 
 use dprint_core::configuration::resolve_new_line_kind;
 use dprint_core::formatting::*;
-use dprint_swc_ext::common::RootNode;
-use dprint_swc_ext::common::SourceTextInfoProvider;
-use dprint_swc_ext::swc::parser::Syntax;
-use dprint_swc_ext::view::Program;
-use dprint_swc_ext::view::ProgramInfoProvider;
+use dprint_core::plugins::is_same_text;
+use oxc_ast::ast::Program;
+use oxc_parser::Token;
 
 use crate::Result;
+use crate::ast::ProgramData;
+use crate::ast::ProgramInfo;
 
 use super::configuration::Configuration;
+use super::format_memory::FormatMemory;
 pub use super::generation::ExternalFormatter;
+use super::generation::format_streamed;
 use super::generation::generate;
 use super::parsing::ParseOptions;
+use super::parsing::ParsedSource;
 use super::parsing::parse_program;
+use super::parsing::parse_source_type;
 
 pub struct FormatTextOptions<'a> {
   pub path: &'a Path,
@@ -27,9 +31,8 @@ pub struct FormatTextOptions<'a> {
   pub text: Arc<str>,
   pub config: &'a Configuration,
   pub external_formatter: Option<&'a ExternalFormatter<'a>>,
-  /// The pool to create the arena for formatting from, which reuses its memory
-  /// between formats. When `None`, the memory is freed once the file is formatted.
-  pub arena_pool: Option<&'a ArenaPool>,
+  /// The memory to format with, which is reused between formats.
+  pub memory: &'a FormatMemory,
 }
 
 /// Formats a file.
@@ -52,6 +55,9 @@ pub struct FormatTextOptions<'a> {
 ///     .next_control_flow_position(NextControlFlowPosition::SameLine)
 ///     .build();
 ///
+/// // and the memory to format with, which is reused between files
+/// let memory = FormatMemory::new();
+///
 /// // now format many files (it is recommended to parallelize this)
 /// let files_to_format = vec![(PathBuf::from("path/to/file.ts"), "const  t  =  5 ;")];
 /// for (file_path, file_text) in files_to_format {
@@ -61,7 +67,7 @@ pub struct FormatTextOptions<'a> {
 ///         text: file_text.into(),
 ///         config: &config,
 ///         external_formatter: None,
-///         arena_pool: None,
+///         memory: &memory,
 ///     });
 ///     // save result here...
 /// }
@@ -73,7 +79,7 @@ pub fn format_text(options: FormatTextOptions) -> Result<Option<String>> {
     text: file_text,
     config,
     external_formatter,
-    arena_pool,
+    memory,
   } = options;
   if super::utils::file_text_has_ignore_comment(&file_text, &config.ignore_file_comment_text) {
     Ok(None)
@@ -85,11 +91,9 @@ pub fn format_text(options: FormatTextOptions) -> Result<Option<String>> {
       path: file_path,
       extension: file_extension,
       text: file_text,
+      allocator_pool: Some(&memory.allocator_pool),
     })?;
-    let syntax = parsed_source.syntax();
-    // the arena is created before the ast view so the print items can borrow from it
-    let arena = create_arena(arena_pool);
-    let formatted = parsed_source.with_view(|program| inner_format_program(&arena, program, syntax, config, external_formatter))?;
+    let formatted = parsed_source.with_program(|program, tokens| inner_format_program(&memory.arena_pool, program, tokens, config, external_formatter))?;
     match formatted {
       Some(new_text) => Ok(Some(new_text)),
       None => {
@@ -103,112 +107,73 @@ pub fn format_text(options: FormatTextOptions) -> Result<Option<String>> {
   }
 }
 
-pub struct FormatParsedSourceOptions<'a, TSource: ProgramInfoProvider> {
-  pub source: &'a TSource,
-  /// Syntax the program was parsed with. For a source parsed by this crate
-  /// use [`ParsedSource::syntax`](crate::parsing::ParsedSource::syntax).
-  pub syntax: Syntax,
+pub struct FormatParsedSourceOptions<'a> {
+  pub source: &'a ParsedSource,
   pub config: &'a Configuration,
   pub external_formatter: Option<&'a ExternalFormatter<'a>>,
-  /// The pool to create the arena for formatting from, which reuses its memory
-  /// between formats. When `None`, the memory is freed once the file is formatted.
-  pub arena_pool: Option<&'a ArenaPool>,
+  /// The memory to format with, which is reused between formats.
+  pub memory: &'a FormatMemory,
 }
 
-/// Formats an already parsed source. This is useful as a performance optimization.
-///
-/// Any parsed source implementing `ProgramInfoProvider` works here, including
-/// `deno_ast::ParsedSource`, so that the text does not need to be parsed twice.
-///
-/// Note that for a source this crate did not parse, it's up to the caller to
-/// first check its parse diagnostics with
-/// [`is_unsupported_syntax_error`](crate::is_unsupported_syntax_error).
-/// Formatting a program that swc recovered text-losing errors from will mangle
-/// the file. A [`ParsedSource`](crate::parsing::ParsedSource) from this crate is
-/// already checked at parse time.
-pub fn format_parsed_source<TSource: ProgramInfoProvider>(options: FormatParsedSourceOptions<TSource>) -> Result<Option<String>> {
+/// Formats a source already parsed by this crate.
+pub fn format_parsed_source(options: FormatParsedSourceOptions) -> Result<Option<String>> {
   let FormatParsedSourceOptions {
     source,
-    syntax,
     config,
     external_formatter,
-    arena_pool,
+    memory,
   } = options;
-  // the arena is created before the ast view so the print items can borrow from it
-  let arena = create_arena(arena_pool);
-  source.with_view(|program| {
-    format_program(FormatProgramOptions {
-      program,
-      syntax,
-      config,
-      external_formatter,
-      arena: &arena,
-    })
-  })
+  if super::utils::file_text_has_ignore_comment(source.text(), &config.ignore_file_comment_text) {
+    return Ok(None);
+  }
+  source.with_program(|program, tokens| inner_format_program(&memory.arena_pool, program, tokens, config, external_formatter))
 }
 
 pub struct FormatProgramOptions<'a> {
-  pub program: Program<'a>,
-  /// Syntax the program was parsed with. For a source parsed by this crate
-  /// use [`ParsedSource::syntax`](crate::parsing::ParsedSource::syntax).
-  pub syntax: Syntax,
+  /// The program, which must have been parsed with the options from
+  /// [`parse_options`](crate::parsing::parse_options) (ex. with parenthesized
+  /// expressions preserved).
+  pub program: &'a Program<'a>,
+  /// The tokens of the program, which are collected by parsing with
+  /// `oxc_parser::config::TokensParserConfig`.
+  pub tokens: &'a [Token],
   pub config: &'a Configuration,
   pub external_formatter: Option<&'a ExternalFormatter<'a>>,
-  /// The arena to allocate the print items in, which needs to be created before
-  /// the ast view so the print items can borrow from the program.
-  pub arena: &'a Arena,
+  /// The memory to format with, which is reused between formats.
+  pub memory: &'a FormatMemory,
 }
 
-/// Formats an ast view of an already parsed source.
+/// Formats an already parsed program.
 ///
-/// Use this when the source was parsed elsewhere (ex. with `deno_ast`). The
-/// program must have been parsed with tokens and comments captured.
+/// Use this when the source was parsed elsewhere, so that the text does not
+/// need to be parsed twice. The program must have been parsed with the tokens
+/// collected and with [`parse_options`](crate::parsing::parse_options).
 ///
-/// The program must have been parsed with the text info, tokens, and comments
-/// all captured, otherwise this errors.
+/// Note that this does not check for syntax errors. Check that the parser
+/// didn't have a fatal error beforehand and that none of its diagnostics are an
+/// [`is_unsupported_syntax_error`](crate::is_unsupported_syntax_error).
 ///
-/// Note that unlike [`format_text`] this does not check for syntax errors that
-/// swc recovered from, because it has no diagnostics to check. Use
-/// [`is_unsupported_syntax_error`](crate::is_unsupported_syntax_error) on the
-/// parse diagnostics beforehand in order to do that — formatting a program that
-/// swc recovered text-losing errors from will mangle the file.
-///
-/// # Example
-///
-/// ```ignore
-/// let arena = Arena::new();
-/// parsed_source.with_view(|program| {
-///   format_program(FormatProgramOptions {
-///     program,
-///     syntax: parsed_source.syntax(),
-///     config: &config,
-///     external_formatter: None,
-///     arena: &arena,
-///   })
-/// })
-/// ```
+/// Errors when the program is missing some of the text, which happens when the
+/// parser drops text while recovering from a syntax error (ex. `10._1;`).
 pub fn format_program(options: FormatProgramOptions) -> Result<Option<String>> {
   let FormatProgramOptions {
     program,
-    syntax,
+    tokens,
     config,
     external_formatter,
-    arena,
+    memory,
   } = options;
-  if program.maybe_text_info().is_none() {
-    return Err("The text info must be provided in order to format a program.".into());
+  if !program.source_text.is_empty() && tokens.is_empty() && (!program.body.is_empty() || !program.directives.is_empty()) {
+    return Err("The tokens must be collected in order to format a program.".into());
   }
-  if program.maybe_token_container().is_none() {
-    return Err("The tokens must be captured in order to format a program.".into());
-  }
-  if program.maybe_comment_container().is_none() {
-    return Err("The comments must be captured in order to format a program.".into());
-  }
-  let file_text = program.text_info().text_str();
-  if super::utils::file_text_has_ignore_comment(file_text, &config.ignore_file_comment_text) {
+  if super::utils::file_text_has_ignore_comment(program.source_text, &config.ignore_file_comment_text) {
     return Ok(None);
   }
-  inner_format_program(arena, program, syntax, config, external_formatter)
+  // the diagnostics aren't known here, so this is always checked
+  if super::parsing::has_text_outside_tokens(program.source_text, program, tokens) {
+    return Err("The program is missing text that's not in its tokens or comments, which happens when the parser recovers from a syntax error.".into());
+  }
+  inner_format_program(&memory.arena_pool, program, tokens, config, external_formatter)
 }
 
 #[cfg(feature = "tracing")]
@@ -217,34 +182,82 @@ pub fn trace_file(file_path: &Path, file_text: &str, config: &Configuration) -> 
     path: file_path,
     extension: None,
     text: file_text.into(),
+    allocator_pool: None,
   })
   .unwrap();
-  let syntax = parsed_source.syntax();
   let arena = Arena::new();
-  dprint_core::formatting::trace_printing(
-    parsed_source.with_view(|program| generate(&arena, program, syntax, config, None)).unwrap(),
-    config_to_print_options(file_text, config),
-  )
+  parsed_source.with_program(|program, tokens| {
+    let data = ProgramData::new(program, tokens);
+    dprint_core::formatting::trace_printing(
+      generate(&arena, ProgramInfo::new(&data), config, None).unwrap(),
+      config_to_print_options(file_text, config),
+    )
+  })
 }
 
 fn inner_format_program<'a>(
-  arena: &'a Arena,
-  program: Program<'a>,
-  syntax: Syntax,
+  arena_pool: &'a ArenaPool,
+  program: &'a Program<'a>,
+  tokens: &'a [Token],
   config: &'a Configuration,
   external_formatter: Option<&'a ExternalFormatter<'a>>,
 ) -> Result<Option<String>> {
-  let file_text = program.text_info().text_str();
-  let print_items = generate(arena, program, syntax, config, external_formatter)?;
-  let result = dprint_core::formatting::print(print_items, config_to_print_options(file_text, config));
-  if result == file_text { Ok(None) } else { Ok(Some(result)) }
+  let data = ProgramData::new(program, tokens);
+  format_program_info(arena_pool, ProgramInfo::new(&data), config, external_formatter)
 }
 
-fn create_arena(arena_pool: Option<&ArenaPool>) -> Arena {
-  match arena_pool {
-    Some(arena_pool) => arena_pool.create_arena(),
-    None => Arena::new(),
+/// Formats a program whose data was already built (ex. along with the child index
+/// for range formatting), which saves building it again.
+pub(crate) fn format_program_info<'a>(
+  arena_pool: &'a ArenaPool,
+  program: ProgramInfo<'a>,
+  config: &'a Configuration,
+  external_formatter: Option<&'a ExternalFormatter<'a>>,
+) -> Result<Option<String>> {
+  if !config.align_assignments {
+    return format_program_info_once(arena_pool, program, config, external_formatter);
   }
+
+  // the alignment is measured from the text before the aligned values, so it's done
+  // on the text that was already formatted without it
+  let unaligned_config = Configuration {
+    align_assignments: false,
+    ..config.clone()
+  };
+  let Some(unaligned) = format_program_info_once(arena_pool, program, &unaligned_config, external_formatter)? else {
+    return format_program_info_once(arena_pool, program, config, external_formatter);
+  };
+  let unaligned: Arc<str> = unaligned.into();
+  let parsed_source = parse_source_type("".into(), unaligned.clone(), program.source_type(), None)?;
+  let aligned = parsed_source.with_program(|program, tokens| {
+    let data = ProgramData::new(program, tokens);
+    format_program_info_once(arena_pool, ProgramInfo::new(&data), config, external_formatter)
+  })?;
+  let aligned = aligned.unwrap_or_else(|| unaligned.to_string());
+  if is_same_text(&aligned, program.text()) {
+    Ok(None)
+  } else {
+    Ok(Some(aligned))
+  }
+}
+
+fn format_program_info_once<'a>(
+  arena_pool: &'a ArenaPool,
+  program: ProgramInfo<'a>,
+  config: &'a Configuration,
+  external_formatter: Option<&'a ExternalFormatter<'a>>,
+) -> Result<Option<String>> {
+  let file_text = program.text();
+  let print_options = config_to_print_options(file_text, config);
+  let arena = arena_pool.create_arena();
+  let result = match format_streamed(&arena, arena_pool, program, config, external_formatter, &print_options)? {
+    Some(result) => result,
+    None => {
+      let print_items = generate(&arena, program, config, external_formatter)?;
+      dprint_core::formatting::print(print_items, print_options)
+    }
+  };
+  if is_same_text(&result, file_text) { Ok(None) } else { Ok(Some(result)) }
 }
 
 fn config_to_print_options(file_text: &str, config: &Configuration) -> PrintOptions {
@@ -253,6 +266,9 @@ fn config_to_print_options(file_text: &str, config: &Configuration) -> PrintOpti
     max_width: config.line_width,
     use_tabs: config.use_tabs,
     new_line_text: resolve_new_line_kind(file_text, config.new_line_kind),
+    // the formatted text is usually about as long as the file text, and a little more covers
+    // nearly every file that gets longer (ex. 00_typescript.js gets 9.6% longer)
+    output_capacity: file_text.len() + file_text.len() / 8,
   }
 }
 
@@ -270,7 +286,7 @@ mod test {
         text: input_text.into(),
         config: &config,
         external_formatter: None,
-        arena_pool: None,
+        memory: &FormatMemory::new(),
       })
       .unwrap()
       .unwrap();
@@ -280,7 +296,9 @@ mod test {
 
   #[test]
   fn syntax_error_from_external_formatter() {
-    let config = crate::configuration::ConfigurationBuilder::new().build();
+    let config = crate::configuration::ConfigurationBuilder::new()
+      .tagged_template_report_embedded_errors(true)
+      .build();
     let result = format_text(FormatTextOptions {
       path: &std::path::PathBuf::from("test.ts"),
       extension: None,
@@ -290,7 +308,7 @@ mod test {
         assert!(matches!(lang, "html"));
         Err("Syntax error from external formatter".into())
       }),
-      arena_pool: None,
+      memory: &FormatMemory::new(),
     });
     assert!(result.is_err());
     assert_eq!(
@@ -300,28 +318,68 @@ mod test {
   }
 
   #[test]
-  fn format_program_from_ast_view() {
+  fn syntax_error_from_external_formatter_not_reported() {
+    let config = crate::configuration::ConfigurationBuilder::new().build();
+    let result = format_text(FormatTextOptions {
+      path: &std::path::PathBuf::from("test.ts"),
+      extension: None,
+      text: "const content = html`<div>broken html</p>`;\n".into(),
+      config: &config,
+      external_formatter: Some(&|_lang, _text, _config| Err("Syntax error from external formatter".into())),
+      memory: &FormatMemory::new(),
+    });
+    // the template is left as is, so the file text doesn't change
+    assert_eq!(result.unwrap(), None);
+  }
+
+  #[test]
+  fn format_program_errors_when_text_is_missing() {
+    // the parser recovers from this by dropping the number
+    let allocator = oxc_allocator::Allocator::default();
+    let ret = oxc_parser::Parser::new(&allocator, "10._1;", oxc_span::SourceType::ts())
+      .with_options(crate::parsing::parse_options())
+      .with_config(oxc_parser::config::TokensParserConfig)
+      .parse();
+    assert!(!ret.fatal_error);
+    let config = crate::configuration::ConfigurationBuilder::new().build();
+    let memory = FormatMemory::new();
+    let result = format_program(FormatProgramOptions {
+      program: &ret.program,
+      tokens: &ret.tokens,
+      config: &config,
+      external_formatter: None,
+      memory: &memory,
+    });
+    assert!(result.err().unwrap().to_string().starts_with("The program is missing text"));
+  }
+
+  #[test]
+  fn format_parsed_program() {
     let config = crate::configuration::ConfigurationBuilder::new().build();
     let parsed_source = parse_program(ParseOptions {
       path: &std::path::PathBuf::from("test.ts"),
       extension: None,
       text: "const  t  =  5 ;".into(),
+      allocator_pool: None,
     })
     .unwrap();
-    let syntax = parsed_source.syntax();
-    let arena = Arena::new();
+    let memory = FormatMemory::new();
     let result = parsed_source
-      .with_view(|program| {
+      .with_program(|program, tokens| {
         format_program(FormatProgramOptions {
           program,
-          syntax,
+          tokens,
           config: &config,
           external_formatter: None,
-          arena: &arena,
+          memory: &memory,
         })
       })
       .unwrap()
       .unwrap();
-    assert_eq!(result, "const t = 5;\n");
+    assert_eq!(
+      result,
+      "const t = 5;
+"
+    );
   }
 }

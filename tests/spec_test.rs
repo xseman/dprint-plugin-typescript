@@ -1,13 +1,34 @@
+mod token_counts;
+
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dprint_core::configuration::*;
-use dprint_core::formatting::ArenaPool;
 use dprint_development::*;
 use dprint_plugin_typescript::configuration::*;
 use dprint_plugin_typescript::*;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync + 'static>>;
+
+/// Gets the tokens and comments that formatting lost.
+fn get_lost_tokens(file_name: &Path, text: &str, formatted_text: &str) -> Vec<String> {
+  fn count(file_name: &Path, text: &str) -> BTreeMap<String, usize> {
+    let source = parsing::parse_program(parsing::ParseOptions {
+      path: file_name,
+      extension: None,
+      text: text.into(),
+      allocator_pool: None,
+    });
+    match source {
+      Ok(source) => source.with_program(token_counts::count),
+      // the specs format the formatted text again, which reports this
+      Err(_) => BTreeMap::new(),
+    }
+  }
+
+  token_counts::get_lost(&count(file_name, text), &count(file_name, formatted_text))
+}
 
 fn external_formatter(lang: &str, text: String, config: &Configuration) -> Result<Option<String>> {
   match lang {
@@ -103,6 +124,13 @@ fn format_sql(text: &str, config: &Configuration) -> Result<Option<String>> {
 
 fn main() {
   //debug_here!();
+  run_all_specs(false);
+  // formats the specs again with every list of statements that can be streamed generated and
+  // printed a chunk for each statement, like the statements of large files are
+  run_all_specs(true);
+}
+
+fn run_all_specs(streaming: bool) {
   let global_config = GlobalConfiguration {
     // for the tests only because a higher indent width increases the likelihood of problems
     indent_width: Some(4),
@@ -119,9 +147,14 @@ fn main() {
     {
       let global_config = global_config.clone();
       // reuse the memory between formats like the Wasm plugin does
-      let arena_pool = ArenaPool::new();
+      let memory = FormatMemory::new();
       Arc::new(move |file_name, file_text, range, spec_config| {
-        let spec_config: ConfigKeyMap = serde_json::from_value(spec_config.clone().into()).unwrap();
+        let mut spec_config = spec_config.clone();
+        // the expected text of these specs is the error
+        let expect_error = spec_config.remove("expectError").is_some_and(|value| value == true);
+        // formatting some code changes its tokens (ex. combining class names)
+        let check_tokens = !spec_config.remove("allowLostTokens").is_some_and(|value| value == true);
+        let spec_config: ConfigKeyMap = serde_json::from_value(spec_config.into()).unwrap();
         let config_result = resolve_config(spec_config, &global_config);
         ensure_no_diagnostics(&config_result.diagnostics);
 
@@ -131,13 +164,27 @@ fn main() {
           text: file_text.into(),
           config: &config_result.config,
           external_formatter: Some(&external_formatter),
-          arena_pool: Some(&arena_pool),
+          memory: &memory,
         };
-        let result = match range {
-          Some(range) => format_text_range(options, range)?,
-          None => format_text(options)?,
+        let format = move || match range {
+          Some(range) => format_text_range(options, range),
+          None => format_text(options),
         };
-        Ok(result)
+        let result = if streaming { with_streaming_chunk_len(0, format) } else { format() };
+        match result {
+          Err(err) if expect_error => Ok(Some(format!("{err}\n"))),
+          Ok(_) if expect_error => Err("Expected formatting to error, but it didn't.".into()),
+          result => {
+            let result = result?;
+            if let Some(formatted_text) = result.as_ref().filter(|_| check_tokens) {
+              let lost = get_lost_tokens(file_name, file_text, formatted_text);
+              if !lost.is_empty() {
+                return Err(format!("Formatting lost {lost:?}. Add `allowLostTokens: true` to the config of the spec file when that's expected.").into());
+              }
+            }
+            Ok(result)
+          }
+        }
       })
     },
     Arc::new(move |_file_name, _file_text, _spec_config| {
@@ -146,7 +193,7 @@ fn main() {
         let spec_config: ConfigKeyMap = serde_json::from_value(_spec_config.clone().into()).unwrap();
         let config_result = resolve_config(spec_config, &global_config);
         ensure_no_diagnostics(&config_result.diagnostics);
-        return serde_json::to_string(&trace_file(_file_name, _file_text, &config_result.config)).unwrap();
+        serde_json::to_string(&trace_file(_file_name, _file_text, &config_result.config)).unwrap()
       }
 
       #[cfg(not(feature = "tracing"))]

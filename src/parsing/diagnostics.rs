@@ -2,12 +2,10 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
-use dprint_swc_ext::common::LineAndColumnDisplay;
-use dprint_swc_ext::common::SourceRange;
-use dprint_swc_ext::common::SourceRangedForSpanned;
-use dprint_swc_ext::common::SourceTextInfo;
-use dprint_swc_ext::swc::parser::error::Error as SwcError;
-use dprint_swc_ext::swc::parser::error::SyntaxError;
+use crate::ast::LineAndColumnDisplay;
+use crate::ast::SourcePos;
+use crate::ast::SourceRange;
+use crate::ast::SourceTextInfo;
 
 /// A syntax error that occurred while parsing.
 #[derive(Debug, Clone)]
@@ -17,16 +15,26 @@ pub struct ParseDiagnostic(Box<ParseDiagnosticInner>);
 struct ParseDiagnosticInner {
   specifier: Arc<str>,
   range: SourceRange,
-  kind: SyntaxError,
+  message: Cow<'static, str>,
   text_info: SourceTextInfo,
 }
 
 impl ParseDiagnostic {
-  pub(crate) fn from_swc_error(err: SwcError, specifier: &Arc<str>, text_info: SourceTextInfo) -> ParseDiagnostic {
+  pub(crate) fn from_oxc_diagnostic(diagnostic: oxc_diagnostics::OxcDiagnostic, specifier: &Arc<str>, text_info: SourceTextInfo) -> ParseDiagnostic {
+    let range = diagnostic
+      .labels
+      .iter()
+      .find(|l| l.primary())
+      .or_else(|| diagnostic.labels.first())
+      .map(|l| {
+        let start = l.offset();
+        SourceRange::new(SourcePos::new(start), SourcePos::new(start + l.len()))
+      })
+      .unwrap_or_default();
     ParseDiagnostic(Box::new(ParseDiagnosticInner {
-      range: err.range(),
+      range,
       specifier: specifier.clone(),
-      kind: err.into_kind(),
+      message: diagnostic.message.clone(),
       text_info,
     }))
   }
@@ -41,33 +49,35 @@ impl ParseDiagnostic {
     self.0.range
   }
 
-  /// Swc syntax error.
-  pub fn kind(&self) -> &SyntaxError {
-    &self.0.kind
-  }
-
   /// Text info of the source the diagnostic occurred in.
   pub fn text_info(&self) -> &SourceTextInfo {
     &self.0.text_info
   }
 
   /// Human readable message describing the error.
-  pub fn message(&self) -> Cow<'_, str> {
-    self.0.kind.msg()
+  pub fn message(&self) -> &str {
+    &self.0.message
   }
 
   /// 1-indexed display position the diagnostic occurred at.
+  ///
+  /// The column number is based on the number of UTF-16 code units from the
+  /// start of the line (ex. a tab is one column), which is what editors such
+  /// as VS Code use when navigating to a `file:line:column` location.
   pub fn display_position(&self) -> LineAndColumnDisplay {
-    self.0.text_info.line_and_column_display(self.clamped_range().start)
+    let index = self.0.text_info.line_and_column_index_utf16(self.clamped_range().start);
+    LineAndColumnDisplay {
+      line_number: index.line_index + 1,
+      column_number: index.column_index + 1,
+    }
   }
 
-  /// swc will sometimes provide a dummy or out of range span, so ensure the
-  /// range is within the text before using it to index into the text.
+  /// Ensures the range is within the text and on UTF-8 char boundaries before using it to index into the text.
   fn clamped_range(&self) -> SourceRange {
-    let text_range = self.0.text_info.range();
-    let start = self.0.range.start.clamp(text_range.start.as_source_pos(), text_range.end);
-    let end = self.0.range.end.clamp(start, text_range.end);
-    SourceRange::new(start, end)
+    let text = self.0.text_info.text_str();
+    let start = text.floor_char_boundary(self.0.range.start.as_index().min(text.len()));
+    let end = text.ceil_char_boundary(self.0.range.end.as_index().clamp(start, text.len()));
+    SourceRange::new(SourcePos::from_index(start), SourcePos::from_index(end))
   }
 }
 
@@ -76,7 +86,7 @@ impl Eq for ParseDiagnostic {}
 impl PartialEq for ParseDiagnostic {
   fn eq(&self, other: &Self) -> bool {
     // excludes the text info
-    self.0.specifier == other.0.specifier && self.0.range == other.0.range && self.0.kind == other.0.kind
+    self.0.specifier == other.0.specifier && self.0.range == other.0.range && self.0.message == other.0.message
   }
 }
 
@@ -127,7 +137,9 @@ impl fmt::Display for ParseDiagnosticsError {
 ///
 /// The range must be within the text info.
 fn get_range_text_highlight(text_info: &SourceTextInfo, byte_range: SourceRange) -> String {
-  let (sub_text, (error_start, error_end)) = get_text_and_error_range(text_info, byte_range);
+  let sub_text = get_highlighted_lines_text(text_info, byte_range);
+  let error_start_column = text_info.line_and_column_index(byte_range.start).column_index;
+  let error_end_column = text_info.line_and_column_index(byte_range.end).column_index;
 
   let mut result = String::new();
   // don't use .lines() here because it will trim any empty
@@ -151,12 +163,8 @@ fn get_range_text_highlight(text_info: &SourceTextInfo, byte_range: SourceRange)
       continue;
     }
 
-    let mut error_start_char_index = if i == 0 { get_column_index_of_pos(sub_text, error_start) } else { 0 };
-    let mut error_end_char_index = if is_last_line {
-      get_column_index_of_pos(sub_text, error_end)
-    } else {
-      line.chars().count()
-    };
+    let mut error_start_char_index = if i == 0 { error_start_column } else { 0 };
+    let mut error_end_char_index = if is_last_line { error_end_column } else { line.chars().count() };
     let line_char_count = line.chars().count();
     if line_char_count > 90 {
       let start_char_index = if error_start_char_index > 60 {
@@ -193,7 +201,7 @@ fn get_range_text_highlight(text_info: &SourceTextInfo, byte_range: SourceRange)
   result
 }
 
-fn get_text_and_error_range(text_info: &SourceTextInfo, byte_range: SourceRange) -> (&str, (usize, usize)) {
+fn get_highlighted_lines_text(text_info: &SourceTextInfo, byte_range: SourceRange) -> &str {
   let mut first_line_index = text_info.line_index(byte_range.start);
   let mut first_line_start = text_info.line_start(first_line_index);
   let last_line_end = text_info.line_end(text_info.line_index(byte_range.end));
@@ -206,25 +214,7 @@ fn get_text_and_error_range(text_info: &SourceTextInfo, byte_range: SourceRange)
     sub_text = text_info.range_text(&SourceRange::new(first_line_start, last_line_end));
   }
 
-  let error_start = byte_range.start - first_line_start;
-  let error_end = error_start + (byte_range.end - byte_range.start);
-  (sub_text, (error_start, error_end))
-}
-
-fn get_column_index_of_pos(text: &str, pos: usize) -> usize {
-  let line_start_byte_pos = get_line_start_byte_pos(text, pos);
-  text[line_start_byte_pos..pos].chars().count()
-}
-
-fn get_line_start_byte_pos(text: &str, pos: usize) -> usize {
-  let text_bytes = text.as_bytes();
-  for i in (0..pos).rev() {
-    if text_bytes.get(i) == Some(&b'\n') {
-      return i + 1;
-    }
-  }
-
-  0
+  sub_text
 }
 
 #[cfg(test)]
@@ -361,13 +351,13 @@ test",
 
   #[test]
   fn range_outside_of_text_is_clamped() {
-    // swc will sometimes provide a dummy span, which must not panic when rendered
+    // a span may be out of range, which must not panic when rendered
     let text_info = text_info("const t = 5;");
     let out_of_range = SourceRange::new(text_info.range().end + 100, text_info.range().end + 200);
     let diagnostic = ParseDiagnostic(Box::new(ParseDiagnosticInner {
       specifier: "file:///test.ts".into(),
       range: out_of_range,
-      kind: SyntaxError::Eof,
+      message: "Unexpected eof".into(),
       text_info,
     }));
     assert_eq!(
@@ -383,7 +373,56 @@ test",
     );
   }
 
+  #[test]
+  fn display_position_tab_is_one_column() {
+    let diagnostic = diagnostic_at_text("\t\tlet a = ;", ";");
+    assert_eq!(
+      diagnostic.display_position(),
+      LineAndColumnDisplay {
+        line_number: 1,
+        column_number: 11,
+      }
+    );
+  }
+
+  #[test]
+  fn display_position_utf16_column() {
+    // 😀 is two utf-16 code units, but the highlight is based on characters
+    let diagnostic = diagnostic_at_text("const a = '😀' + ;", ";");
+    assert_eq!(
+      diagnostic.to_string(),
+      concat!("Unexpected eof at file:///test.ts:1:18\n\n", "  const a = '😀' + ;\n", "                  ~")
+    );
+  }
+
+  #[test]
+  fn display_clamps_mid_codepoint_range_to_char_boundaries() {
+    let text_info = text_info("const a = '😀';");
+    let emoji_start = "const a = '".len();
+    let diagnostic = ParseDiagnostic(Box::new(ParseDiagnosticInner {
+      specifier: "file:///test.ts".into(),
+      range: SourceRange::new(SourcePos::from_index(emoji_start + 1), SourcePos::from_index(emoji_start + 2)),
+      message: "Bad char".into(),
+      text_info,
+    }));
+    assert_eq!(
+      diagnostic.to_string(),
+      concat!("Bad char at file:///test.ts:1:12\n\n", "  const a = '😀';\n", "             ~")
+    );
+  }
+
+  fn diagnostic_at_text(text: &str, sub_text: &str) -> ParseDiagnostic {
+    let text_info = text_info(text);
+    let start = text_info.range().start + text.find(sub_text).unwrap();
+    ParseDiagnostic(Box::new(ParseDiagnosticInner {
+      specifier: "file:///test.ts".into(),
+      range: SourceRange::new(start, start + sub_text.len()),
+      message: "Unexpected eof".into(),
+      text_info,
+    }))
+  }
+
   fn text_info(text: &str) -> SourceTextInfo {
-    SourceTextInfo::from_string(text.to_string())
+    SourceTextInfo::new(text.into())
   }
 }

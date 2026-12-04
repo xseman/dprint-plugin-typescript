@@ -1,9 +1,8 @@
 [package]
 name = "dprint-plugin-typescript"
-version = "0.96.1"
+version = "0.103.3"
 authors = ["David Sherret <dsherret@gmail.com>"]
 edition = "2024"
-homepage = "https://github.com/dprint/dprint-plugin-typescript"
 keywords = ["formatting", "formatter", "typescript", "javascript"]
 license = "MIT"
 repository = "https://github.com/dprint/dprint-plugin-typescript"
@@ -14,6 +13,7 @@ crate-type = ["lib", "cdylib"]
 
 [profile.release]
 opt-level = 3
+codegen-units = 1
 debug = false
 lto = true
 debug-assertions = false
@@ -36,15 +36,24 @@ harness = false
 
 [dependencies]
 capacity_builder = "0.5.0"
-dprint-core = { version = "0.75.2", features = ["formatting"] }
+dprint-core = { version = "0.80.2", features = ["formatting"] }
 dprint-core-macros = "0.1.0"
-dprint-swc-ext = { version = "0.27.1", features = ["view"] }
 globset = "0.4"
+memchr = "2.7"
+oxc_allocator = "0.160.0"
+oxc_ast = "0.160.0"
+oxc_ast_visit = "0.160.0"
+oxc_diagnostics = "0.160.0"
+oxc_parser = "0.160.0"
+oxc_span = "0.160.0"
+oxc_syntax = "0.160.0"
 percent-encoding = "2.3.1"
 rustc-hash = "2.1.1"
+self_cell = "1.2.0"
 serde = { version = "1.0.144", features = ["derive"] }
 serde_json = { version = "1.0", optional = true }
 thiserror = "2.0.18"
+unicode-width = "0.2.0"
 
 [dev-dependencies]
 dprint-development = "0.12.1"
